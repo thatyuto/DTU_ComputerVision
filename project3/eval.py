@@ -37,12 +37,41 @@ def save_predictions(model, dataset, device, out_path: Path, n: int):
 
 def main():
     args = parse_args()
-    # TODO:
-    # 1. ckpt = torch.load(args.ckpt)；用 ckpt["args"] 里的 dataset / model / loss 重建
-    # 2. 对每个 split: run_epoch(..., optimizer=None) -> 指标
-    # 3. 打印成表格，写 metrics.json 到 ckpt 同目录
-    # 4. save_predictions(test split)
-    raise NotImplementedError
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ckpt_path = Path(args.ckpt)
+
+    # ① 读取 checkpoint: {"model": 参数, "args": 训练时的设置, "epoch": ..., "val": ...}
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    print(f"checkpoint: epoch {ckpt['epoch']}, 训练时 val dice {ckpt['val']['dice']:.4f}")
+
+    # ② 重建模型，装回参数
+    model = build_model(ckpt["args"]["model"])
+    model.load_state_dict(ckpt["model"])
+    model = model.to(device)
+
+    # 评估时统一用普通 BCE 算 loss，不同实验的 loss 才能直接比较
+    criterion = torch.nn.BCEWithLogitsLoss()
+
+    # ③ 每个 split 跑一次评估
+    results = {}
+    for split in args.splits:
+        ds = build_dataset(ckpt["args"]["dataset"], split, augment=False)   # 评估时都不要翻转
+        loader = DataLoader(ds, batch_size=4, shuffle=False)
+        results[split] = run_epoch(model, loader, criterion, device, None, None)  # 不传 optimizer = 评估模式
+
+    # ④ 打印表格 + 存 json
+    names = ["dice", "iou", "accuracy", "sensitivity", "specificity"]
+    print(f"{'split':<6}" + "".join(f"{n:>13}" for n in names))
+    for split, m in results.items():
+        print(f"{split:<6}" + "".join(f"{m[n]:>13.4f}" for n in names))
+
+    out_json = ckpt_path.parent / "metrics.json"
+    out_json.write_text(json.dumps(results, indent=2))
+    print(f"已保存 {out_json}")
+
+    # ⑤ 对比图（第 2 部分写完后再打开这两行）
+    # test_ds = build_dataset(ckpt["args"]["dataset"], "test", augment=False)
+    # save_predictions(model, test_ds, device, ckpt_path.parent / "predictions.png", args.n_vis)
 
 
 if __name__ == "__main__":

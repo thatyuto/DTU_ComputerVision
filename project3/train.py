@@ -115,16 +115,21 @@ def main():
     criterion = build_loss(args.loss, pos_weight).to(device)
 
     # ④ 优化器
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    # weight_decay: 轻微惩罚过大的权重，减少过拟合
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    # 学习率按余弦曲线从 args.lr 慢慢降到 0: 前期步子大学得快，后期步子小更稳，val dice 不再来回跳
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
     history = []      # 记录每个epoch的指标，最后写成json
     best_dice = -1.0  # 目前最好的val dice
     for epoch in range(1, args.epochs + 1):
         train_m = run_epoch(model, train_loader, criterion, device, optimizer, args.max_batches)
         val_m  = run_epoch(model, val_loader, criterion, device, None, args.max_batches)
+        lr = optimizer.param_groups[0]["lr"]  # 这个 epoch 用的学习率
+        scheduler.step()                       # 每个 epoch 结束后，把学习率调小一点
 
         # 记录
-        history.append({"epoch": epoch, "train":train_m, "val":val_m})
+        history.append({"epoch": epoch, "lr": lr, "train":train_m, "val":val_m})
         print(f"epoch {epoch:3d} | train loss {train_m['loss']:.4f} dice {train_m['dice']:.4f} "
               f"| val loss {val_m['loss']:.4f} dice {val_m['dice']:.4f}", flush=True)
 

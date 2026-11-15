@@ -34,6 +34,12 @@ class EncoderDecoder(nn.Module):
         # bottleneck
         self.bottleneck_conv = nn.Conv2d(base, base, 3, padding=1)
 
+        # 每个 conv 后面一个 BatchNorm (最后输出层 dec_conv3 除外)，和 U-Net 一致，对比才公平
+        self.bn = nn.ModuleDict({
+            name: nn.BatchNorm2d(base)
+            for name in ["enc0", "enc1", "enc2", "enc3", "b", "dec0", "dec1", "dec2"]
+        })
+
         # decoder (upsampling)
         # scale_factor=2: 放大 2 倍，任何能被 16 整除的输入尺寸都能还原
         # (课上写的 nn.Upsample(16) 是放大"到" 16x16，只适用于 128 的输入)
@@ -47,19 +53,20 @@ class EncoderDecoder(nn.Module):
         self.dec_conv3 = nn.Conv2d(base, out_ch, 3, padding=1)  # 最后一层: base -> out_ch (=1)
 
     def forward(self, x):
-        # encoder: conv -> relu -> pool，每次宽高减半
-        e0 = self.pool0(F.relu(self.enc_conv0(x)))
-        e1 = self.pool1(F.relu(self.enc_conv1(e0)))
-        e2 = self.pool2(F.relu(self.enc_conv2(e1)))
-        e3 = self.pool3(F.relu(self.enc_conv3(e2)))
+        bn = self.bn
+        # encoder: conv -> BN -> relu -> pool，每次宽高减半
+        e0 = self.pool0(F.relu(bn["enc0"](self.enc_conv0(x))))
+        e1 = self.pool1(F.relu(bn["enc1"](self.enc_conv1(e0))))
+        e2 = self.pool2(F.relu(bn["enc2"](self.enc_conv2(e1))))
+        e3 = self.pool3(F.relu(bn["enc3"](self.enc_conv3(e2))))
 
         # bottleneck
-        b = F.relu(self.bottleneck_conv(e3))
+        b = F.relu(bn["b"](self.bottleneck_conv(e3)))
 
-        # decoder: upsample -> conv -> relu，每次宽高翻倍
-        d0 = F.relu(self.dec_conv0(self.upsample0(b)))
-        d1 = F.relu(self.dec_conv1(self.upsample1(d0)))
-        d2 = F.relu(self.dec_conv2(self.upsample2(d1)))
+        # decoder: upsample -> conv -> BN -> relu，每次宽高翻倍
+        d0 = F.relu(bn["dec0"](self.dec_conv0(self.upsample0(b))))
+        d1 = F.relu(bn["dec1"](self.dec_conv1(self.upsample1(d0))))
+        d2 = F.relu(bn["dec2"](self.dec_conv2(self.upsample2(d1))))
         d3 = self.dec_conv3(self.upsample3(d2))  # no activation: 输出 logits 给 loss
         return d3
 
@@ -67,16 +74,21 @@ class EncoderDecoder(nn.Module):
 
 class DoubleConv(nn.Module):
     """
-    double convolution
+    double convolution: (conv3x3 -> BatchNorm -> ReLU) x 2
 
-    it will make the channel double, and keep the size same
+    通道 in_ch -> out_ch，宽高不变。
+    BatchNorm 把每个通道的输出拉回 平均 0、标准差 1，深层网络训练更稳:
+    没有它时 DRIVE 卡在"全猜背景"约 100 个 epoch，PH2 的 loss 会突然跳高。
+    conv 的 bias=False: BatchNorm 自己会加一个可学习的偏移，conv 的 bias 就多余了。
     """
     def __init__(self, in_ch: int, out_ch: int):
         super().__init__()
         self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1),
+            nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch),
             nn.ReLU(inplace=True),
-            nn.Conv2d(out_ch, out_ch, 3, padding=1),
+            nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch),
             nn.ReLU(inplace=True)
         )
     def forward(self, x):

@@ -63,15 +63,25 @@ def load_resized(image_path: Path, mask_paths: list[Path], size: int):
 
 def random_flip(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
     """
-    数据增强: 随机水平/垂直翻转。
-    同一个样本的 image 和所有 mask 一起翻转 (抛一次硬币，对所有 tensor 用同一个结果)，
+    数据增强: 随机水平/垂直翻转 + 随机旋转 0/90/180/270 度 + 图像亮度随机变化。
+    约定: tensors[0] 是 image，后面的都是 mask。
+
+    同一个样本的 image 和所有 mask 一起翻转/旋转 (抛一次硬币，对所有 tensor 用同一个结果)，
     否则 image 翻了 mask 没翻，答案就对不上了。
+    亮度只改 image: mask 是答案，不能变。
     """
     if random.random() < 0.5:
         tensors = [TF.hflip(t) for t in tensors]
     if random.random() < 0.5:
         tensors = [TF.vflip(t) for t in tensors]
-    return tensors
+
+    # 旋转 k 次 90 度。图已经 resize 成正方形，所以旋转后形状不变
+    k = random.randint(0, 3)
+    tensors = [torch.rot90(t, k, dims=(-2, -1)) for t in tensors]
+
+    # 亮度乘 0.9~1.1 之间的一个随机数，clamp 保证还在 0~1 范围内
+    image = (tensors[0] * random.uniform(0.9, 1.1)).clamp(0, 1)
+    return [image, *tensors[1:]]
 
 
 class PH2Dataset(Dataset):
