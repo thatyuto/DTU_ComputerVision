@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader
 
 from datasets import build_dataset
 from losses import build_loss, compute_pos_weight
-from metrics import all_metrics
+from metrics import confusion, dice, iou, accuracy, sensitivity, specificity
 from models import build_model
 
 
@@ -45,8 +45,54 @@ def run_epoch(model, loader, criterion, device, optimizer=None, max_batches=None
     DRIVE 的 batch 是 (image, mask, fov)，PH2 是 (image, mask)。
     """
     # TODO
-    raise NotImplementedError
+    train = optimizer is not None
+    model.train(train)
 
+    total_loss, n_batches = 0.0, 0
+    tp = fp = fn = tn = 0.0
+
+    with torch.set_grad_enabled(train):
+        for i, batch in enumerate(loader):
+            if max_batches is not None and i >= max_batches:  # 当达到最大batch数时，停止训练
+                break
+
+            # (a) 拆开 batch，搬到 device。DRIVE 有 3 个，PH2 有 2 个
+            images, masks = batch[0].to(device), batch[1].to(device)
+            fov = batch[2].to(device) if len(batch) > 2 else None
+
+            # (b) 前向 -> loss
+            logits = model(images)
+            # criterion is the loss function, which is built based on the specified loss type (bce, focal, or weighted_bce)
+            loss = criterion(logits, masks)
+
+            if train:
+                # (c) 训练时才需：清空梯度 → 反向传播 → 更新参数
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+
+            # (d) 累加 loss 和混淆矩阵
+            total_loss += loss.item()
+            n_batches += 1
+            pred = (torch.sigmoid(logits) > 0.5).float()  # [B,1,H,W]，0/1
+            c = confusion(pred, masks, fov)  # dict: dice/iou
+            tp += c[0].item()
+            fp += c[1].item()
+            fn += c[2].item()
+            tn += c[3].item()
+
+    # (e) 用整个split的总数算指标
+    result = {"loss": total_loss / max(n_batches,1)}
+
+    result.update({
+        "dice": dice(tp, fp, fn, tn),
+        "iou": iou(tp, fp, fn, tn),
+        "accuracy": accuracy(tp, fp, fn, tn),
+        "sensitivity": sensitivity(tp, fp, fn, tn),
+        "specificity": specificity(tp, fp, fn, tn),
+    })
+    return result
+            
 
 def main():
     args = parse_args()
@@ -55,17 +101,45 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed)
 
-    # TODO:
-    # 1. build_dataset(train/val) -> DataLoader (train shuffle=True)
-    # 2. build_model -> to(device)
-    # 3. pos_weight = compute_pos_weight(train_ds) if args.loss == "weighted_bce"
-    #    criterion = build_loss(args.loss, pos_weight).to(device)
-    # 4. optimizer = Adam
-    # 5. 每个 epoch: run_epoch(train) -> run_epoch(val) -> 记录 history
-    #    val dice 最好时 torch.save({"model": ..., "args": vars(args)}, out_dir / "best.pt")
-    # 6. 写 history.json
-    raise NotImplementedError
+    # ① 数据集和 DataLoader
+    train_ds = build_dataset(args.dataset, "train")
+    val_ds = build_dataset(args.dataset, "val")
+    train_loader = DataLoader(train_ds, batch_size = args.batch_size, shuffle = True)
+    val_loader = DataLoader(val_ds, batch_size = args.batch_size, shuffle = False)
 
+    # ② 模型
+    model = build_model(args.model).to(device)
+
+    # ③ 损失函数
+    pos_weight = compute_pos_weight(train_ds) if args.loss == "weighted_bce" else None
+    criterion = build_loss(args.loss, pos_weight).to(device)
+
+    # ④ 优化器
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+
+    history = []      # 记录每个epoch的指标，最后写成json
+    best_dice = -1.0  # 目前最好的val dice
+    for epoch in range(1, args.epochs + 1):
+        train_m = run_epoch(model, train_loader, criterion, device, optimizer, args.max_batches)
+        val_m  = run_epoch(model, val_loader, criterion, device, None, args.max_batches)
+
+        # 记录
+        history.append({"epoch": epoch, "train":train_m, "val":val_m})
+        print(f"epoch {epoch:3d} | train loss {train_m['loss']:.4f} dice {train_m['dice']:.4f} "
+              f"| val loss {val_m['loss']:.4f} dice {val_m['dice']:.4f}", flush=True)
+
+    # val dice 最好时保存模型
+        if val_m["dice"] > best_dice:
+            best_dice = val_m["dice"]
+            torch.save(
+                {"model": model.state_dict(), "args": vars(args), "epoch": epoch, "val": val_m},
+                out_dir / "best.pt",
+            )
+
+    # 每个epoch都写一次history(任务中途被杀掉也不会全丢)
+        (out_dir  / "history.json").write_bytes(json.dumps(history, indent=2).encode("utf-8"))
+    print(f"最好的 val dice = {best_dice:.4f}，模型存在 {out_dir / 'best.pt'}")
+    
 
 if __name__ == "__main__":
     main()
