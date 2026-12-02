@@ -157,3 +157,4 @@ if __name__ == "__main__":
     for name in ["encdec", "unet"]:
         m = build_model(name)
         print(name, m(x).shape)  # 应为 [2, 1, 256, 256]
+
